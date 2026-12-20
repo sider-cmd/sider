@@ -4622,6 +4622,34 @@ app.post('/callback', line.middleware(config), async (req, res) => {
 });
 
 // LINE 訊息處理核心
+
+const privateChatTimes = [];
+async function privateChat(event, env, post, now = Date.now()) {
+  const txt = event.message?.text?.trim() || "";
+  if (!/^小安/.test(txt)) return null;
+  if (event.source?.type !== "user" || !event.source.userId ||
+      require("node:crypto").createHash("sha256").update(event.source.userId).digest("hex") !== "7fa5bf01f9314473f9b4c15462d52a90b28786a96b690f92ca9c42a325a5eff3") return "";
+  const question = txt.slice(2).replace(/^[，,：:\s]+/, "");
+  if (!question) return "我在。請輸入「小安，幫我安排一天的行程」。";
+  if (question.length > 1000 || /持股|股票|帳號|密碼|金鑰|驗證碼|身分證|信用卡|報價單|機密|[0-9]{8,}/i.test(question))
+    return "這段內容暫不傳給 AI。查持股請直接輸入「我的持股」。";
+  if (!/(?:iHCg|_tvg)$/.test(env.GEMINI_API_KEY || "")) return "小安的免費金鑰尚未核對，沒有送出問題。";
+  while (privateChatTimes.length && privateChatTimes[0] <= now - 86400000) privateChatTimes.shift();
+  if (privateChatTimes.length >= 20 || privateChatTimes.filter(t => t > now - 60000).length >= 3)
+    return "已達小安的使用上限，請稍後再試。";
+  privateChatTimes.push(now);
+  try {
+    const result = await post("https://generativelanguage.googleapis.com/v1beta/models/" + "gemini-3.1-flash-lite" + ":generateContent",
+      {systemInstruction:{parts:[{text:"你是西德的生活助理小安。使用台灣繁體中文，簡短回答。你只能提供文字建議，不能執行工作或查詢帳戶。"}]},
+       contents:[{role:"user",parts:[{text:question}]}],generationConfig:{maxOutputTokens:800}},
+      {headers:{"x-goog-api-key":env.GEMINI_API_KEY},timeout:12000,maxRedirects:0});
+    return result.data?.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text).join("").trim().slice(0,4000) || "這次沒有取得回答。";
+  } catch (err) { console.warn("Private chat failed", err.response?.status || "network");
+    return err.response?.status === 429 ? "已達 Gemini 用量上限，請稍後再試。" : "小安暫時無法回答，請稍後再試。";
+  }
+}
+
+
 async function handleEvent(event) {
   if (event.type !== 'message') {
     return Promise.resolve(null);
@@ -4668,6 +4696,11 @@ async function handleEvent(event) {
     return Promise.resolve(null);
   }
 
+  const privateReply = await privateChat(event, process.env, axios.post.bind(axios));
+  if (privateReply !== null) {
+    if (!privateReply) return null;
+    return client.replyMessage(event.replyToken, { type: 'text', text: privateReply });
+  }
   const userMessage = event.message.text;
   const marketInput = userMessage.trim();
 
