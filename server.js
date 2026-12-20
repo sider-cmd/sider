@@ -4723,12 +4723,24 @@ async function receivePrivateMedia(event) {
         validateStatus:()=>true, timeout:8000,signal:AbortSignal.timeout(10000)
       });
       if(res.status!==200){
-        res.data?.destroy();
         if(res.status===401){
+          let body='';
+          try {
+            for await(const piece of res.data) {
+              body+=piece.toString();
+              if(body.length>4096) break;
+            }
+          } catch {}
+          const reason=/expired/i.test(body)?'expired':/invalid.*token|invalid.*bearer/i.test(body)?'invalid-token':/scope|permission/i.test(body)?'permission':/authentication failed/i.test(body)?'auth-failed':'unspecified';
+          const ready=audio ? await axios.get('https://api-data.line.me/v2/bot/message/'+id+'/content/transcoding',{
+            headers:lineMediaAuth(),timeout:4000,maxRedirects:0,validateStatus:()=>true
+          }).then(r=>r.status).catch(()=>0):0;
           await verifyLineAuth();
-          console.warn('LINE media auth rejected',Boolean(res.headers?.['x-line-request-id']));
-          return 'LINE 拒絕下載附件（401）。請先用手機鍵盤的語音輸入傳文字，不必重錄附件。';
+          console.warn('LINE media auth',reason,ready);
+          return 'LINE 仍拒絕下載，代碼 401/'+ready+'/'+reason+'。請保留原錄音，不必重錄。';
         }
+        res.data?.destroy();
+        if([404,410].includes(res.status)) return 'LINE 無法提供這則附件，可能已過期。';
         if([202,500,502,503,504].includes(res.status)&&attempt<2){
           await new Promise(resolve=>setTimeout(resolve,700*(attempt+1)));
           continue;
@@ -4767,6 +4779,13 @@ async function handleEvent(event) {
     return Promise.resolve(null);
   }
 
+  if (event.message.type==='text' && event.message.text.trim()==='小安重試語音' && privateOwner(event)) {
+    const id=event.message.quotedMessageId;
+    if (!id) return client.replyMessage(event.replyToken,{type:'text',text:'請長按自己先前要交給 Gemini 的語音，選回覆，再輸入「小安重試語音」。'});
+    pendingMedia={mode:'語音',until:Date.now()+120000};
+    const text=await receivePrivateMedia({...event,message:{id,type:'audio'}});
+    return client.replyMessage(event.replyToken,{type:'text',text});
+  }
   if (['audio','image'].includes(event.message.type)) {
     const response=await receivePrivateMedia(event);
     if(response) return client.replyMessage(event.replyToken,{type:'text',text:response});
