@@ -29,6 +29,19 @@ const config = {
 };
 
 const client = new line.Client(config);
+const lineMediaAuth = () => ({
+  Authorization: 'Bearer ' + process.env.LINE_CHANNEL_ACCESS_TOKEN.trim(),
+  'User-Agent': 'SiderLineBot/2.1'
+});
+async function verifyLineAuth() {
+  try {
+    const r = await axios.get('https://api.line.me/v2/bot/info',{
+      headers: lineMediaAuth(), maxRedirects:0,timeout:8000,validateStatus:()=>true
+    });
+    console.info('LINE auth check',r.status, Boolean(r.data?.userId));
+  } catch {console.warn('LINE auth check unavailable');}
+}
+verifyLineAuth();
 let openaiClient;
 const getOpenAIClient = () => {
   if (!OPENAI_API_ENABLED) {
@@ -4705,12 +4718,17 @@ async function receivePrivateMedia(event) {
     const limit=6*1024*1024;
     let buf;
     for(let attempt=0;attempt<3;attempt++){
-      const res=await fetch('https://api-data.line.me/v2/bot/message/'+id+'/content',{
-        headers:{Authorization:'Bearer '+config.channelAccessToken},
-        redirect:'error',signal:AbortSignal.timeout(8000)
+      const res=await axios.get('https://api-data.line.me/v2/bot/message/'+id+'/content',{
+        headers:lineMediaAuth(), responseType:'stream',maxRedirects:0,
+        validateStatus:()=>true, timeout:8000,signal:AbortSignal.timeout(10000)
       });
       if(res.status!==200){
-        await res.body?.cancel();
+        res.data?.destroy();
+        if(res.status===401){
+          await verifyLineAuth();
+          console.warn('LINE media auth rejected',Boolean(res.headers?.['x-line-request-id']));
+          return 'LINE 拒絕下載附件（401）。請先用手機鍵盤的語音輸入傳文字，不必重錄附件。';
+        }
         if([202,500,502,503,504].includes(res.status)&&attempt<2){
           await new Promise(resolve=>setTimeout(resolve,700*(attempt+1)));
           continue;
@@ -4718,10 +4736,10 @@ async function receivePrivateMedia(event) {
         console.warn('LINE content status',res.status);
         return 'LINE 附件下載未完成（'+res.status+'），請告訴小安這個代碼。';
       }
-      if(!res.body) return 'LINE 附件沒有內容。';
+      if(!res.data) return 'LINE 附件沒有內容。';
       const chunks=[];
       let bytes=0;
-      for await(const chunk of res.body){
+      for await(const chunk of res.data){
         bytes+=chunk.byteLength;
         if(bytes>limit)return '附件超過 6 MB，請縮小後重新開始。';
         chunks.push(Buffer.from(chunk));
