@@ -4651,7 +4651,7 @@ async function privateChat(event, env, post, now = Date.now(), media = null) {
   const question = txt.slice(2).replace(/^[，,：:\s]+/, "");
   if (expires <= now) turns = [];
   if (question === '清除記憶') {
-    turns = []; chatEpoch++; pendingMedia = null;
+    turns = []; failedVoice=null; chatEpoch++; pendingMedia = null;
     return '已清除本機對話暫存並取消待收附件。';
   }
   if (question === '取消') {pendingMedia=null;return '已取消待收附件。'}
@@ -4659,7 +4659,7 @@ async function privateChat(event, env, post, now = Date.now(), media = null) {
     pendingMedia={mode:question,until:now+120000};
     return '請在兩分鐘內傳一則'+question+'（上限 6 MB）。會交由免費 Gemini 處理，請勿傳個資、機密或未經同意的人像。取消請輸入「小安取消」。';
   }
-  if (!media && (!question || question==='功能')) return '每句以「小安」開頭。可試：\n小安，規劃三天旅行\n小安照片／小安語音／小安施工照片\n小安施工日誌 今天封板，明天批土\n小安搜尋 台灣科技\n小安提醒 30分鐘 喝水\n小安行事曆 2027-01-08 09:00 例會\n小安郵件 請廠商確認交期\n小安清除記憶\n股票指令照舊。';
+  if (!media && (!question || question==='功能')) return '每句以「小安」開頭。可試：\n小安，規劃三天旅行\n語音直接傳，交由 Gemini 轉寫，請勿傳機密。下載失敗可在 10 分鐘內輸入「小安重試語音」。\n小安照片／小安施工照片\n小安施工日誌 今天封板，明天批土\n小安搜尋 台灣科技\n小安提醒 30分鐘 喝水\n小安行事曆 2027-01-08 09:00 例會\n小安郵件 請廠商確認交期\n小安清除記憶\n股票指令照舊。';
   const cal=question.match(/^行事曆\s+(\d{4}-\d\d-\d\d) (\d\d:\d\d) (.+)$/);
   if (cal) {
     const date=new Date(cal[1]+'T'+cal[2]+':00+08:00');
@@ -4705,13 +4705,34 @@ async function privateChat(event, env, post, now = Date.now(), media = null) {
 
 
 
-async function receivePrivateMedia(event) {
-  if (!privateOwner(event) || !pendingMedia) return null;
-  const {mode,until}=pendingMedia;
-  pendingMedia=null;
-  if (Date.now()>until) return '已逾兩分鐘，請重新輸入小安'+mode+'。';
+let failedVoice = null;
+let voiceBusy = false;
+async function receivePrivateMedia(event, retry=false) {
+  if(!privateOwner(event)) return null;
+  if(event.message.type!=='audio') {
+    if(!pendingMedia || pendingMedia.mode==='語音') return null;
+    const {mode,until}=pendingMedia;
+    pendingMedia=null;
+    if(Date.now()>until) return '照片接收已逾時，請重新輸入小安'+mode+'。';
+    return downloadPrivateMedia(event,mode);
+  }
+  if(voiceBusy) return '上一則語音仍在處理，這則未送出。';
+  if(pendingMedia?.mode==='語音') pendingMedia=null;
+  const epoch=chatEpoch;
+  const until=retry ? failedVoice?.until : Date.now()+600000;
+  voiceBusy=true;
+  try {
+    const result=await downloadPrivateMedia(event,'語音');
+    if(epoch===chatEpoch && !retry && /^LINE (仍拒絕|附件下載未完成|附件逾時|附件讀取異常|回傳空白)/.test(result)){
+      const item={id:event.message.id,until};
+      failedVoice=item;
+      setTimeout(()=>{if(failedVoice===item) failedVoice=null;},Math.max(0,until-Date.now())).unref();
+    } else if(!/^LINE /.test(result)) failedVoice=null;
+    return result;
+  } finally {voiceBusy=false;}
+}
+async function downloadPrivateMedia(event,mode) {
   const audio=mode==='語音';
-  if(event.message.type!==(audio?'audio':'image')) return '附件種類不符，請重新輸入小安'+mode+'。';
   try {
     const id=String(event.message.id);
     if(!/^\d+$/.test(id)) return 'LINE 附件編號無效。';
@@ -4737,7 +4758,7 @@ async function receivePrivateMedia(event) {
           }).then(r=>r.status).catch(()=>0):0;
           await verifyLineAuth();
           console.warn('LINE media auth',reason,ready);
-          return 'LINE 仍拒絕下載，代碼 401/'+ready+'/'+reason+'。請保留原錄音，不必重錄。';
+          return 'LINE 仍拒絕下載，代碼 401/'+ready+'/'+reason+'。請勿重錄，這是 LINE 下載授權問題。';
         }
         res.data?.destroy();
         if([404,410].includes(res.status)) return 'LINE 無法提供這則附件，可能已過期。';
@@ -4780,10 +4801,8 @@ async function handleEvent(event) {
   }
 
   if (event.message.type==='text' && event.message.text.trim()==='小安重試語音' && privateOwner(event)) {
-    const id=event.message.quotedMessageId;
-    if (!id) return client.replyMessage(event.replyToken,{type:'text',text:'請長按自己先前要交給 Gemini 的語音，選回覆，再輸入「小安重試語音」。'});
-    pendingMedia={mode:'語音',until:Date.now()+120000};
-    const text=await receivePrivateMedia({...event,message:{id,type:'audio'}});
+    if (!failedVoice || Date.now()>=failedVoice.until) return client.replyMessage(event.replyToken,{type:'text',text:'沒有可重試的語音。可直接傳一則新錄音，不用先打字。'});
+    const text=await receivePrivateMedia({...event,message:{id:failedVoice.id,type:'audio'}},true);
     return client.replyMessage(event.replyToken,{type:'text',text});
   }
   if (['audio','image'].includes(event.message.type)) {
